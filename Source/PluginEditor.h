@@ -51,7 +51,7 @@ private:
         void paint(juce::Graphics& g) override;
 
     private:
-        float displayedBloom = 0.0f;
+        float displayedBloom = 1.0f;
         float displayedEnergy = 0.0f;
         float displayedDuck = 1.0f;
         bool isFrozen = false;
@@ -70,6 +70,7 @@ private:
     RotaryControl decayKnob;
     RotaryControl dampKnob;
     RotaryControl preDelayKnob;
+    RotaryControl lowCutKnob;
 
     // LUNAR MOD section
     RotaryControl swayKnob;
@@ -81,6 +82,8 @@ private:
 
     // TIDE & SPACE section
     RotaryControl tideKnob;
+    RotaryControl tideInputKnob;
+    juce::ToggleButton sidechainButton;
     RotaryControl varnishKnob;
     RotaryControl mixKnob;
     RotaryControl outputKnob;
@@ -93,10 +96,13 @@ private:
     std::unique_ptr<SliderAttachment> decayAtt;
     std::unique_ptr<SliderAttachment> dampAtt;
     std::unique_ptr<SliderAttachment> preDelayAtt;
+    std::unique_ptr<SliderAttachment> lowCutAtt;
     std::unique_ptr<SliderAttachment> swayAtt;
     std::unique_ptr<ComboAttachment>  eclipseModeAtt;
     std::unique_ptr<SliderAttachment> eclipseAmountAtt;
     std::unique_ptr<SliderAttachment> tideAtt;
+    std::unique_ptr<SliderAttachment> tideInputAtt;
+    std::unique_ptr<ButtonAttachment> sidechainAtt;
     std::unique_ptr<SliderAttachment> varnishAtt;
     std::unique_ptr<ButtonAttachment> freezeAtt;
     std::unique_ptr<SliderAttachment> mixAtt;

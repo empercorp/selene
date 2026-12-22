@@ -66,11 +66,39 @@ void processInBlocks(Selene::SeleneDSP& dsp, std::vector<float>& l, std::vector<
     }
 }
 
+void processInBlocksWithSidechain(Selene::SeleneDSP& dsp,
+                                  std::vector<float>& l, std::vector<float>& r,
+                                  const std::vector<float>& scL, const std::vector<float>& scR)
+{
+    const size_t total = l.size();
+    for (size_t pos = 0; pos < total; pos += static_cast<size_t>(kBlockSize))
+    {
+        const int n = static_cast<int>(std::min<size_t>(static_cast<size_t>(kBlockSize), total - pos));
+        dsp.processBlock(l.data() + pos, r.data() + pos, n, scL.data() + pos, scR.data() + pos);
+    }
+}
+
+double highFrequencyEnergy(const std::vector<float>& l, const std::vector<float>& r, size_t start, size_t end)
+{
+    const size_t nEnd = std::min({ end, l.size(), r.size() });
+    if (nEnd <= start + 1)
+        return 0.0;
+
+    double sumSq = 0.0;
+    for (size_t i = start + 1; i < nEnd; ++i)
+    {
+        const double dl = static_cast<double>(l[i]) - static_cast<double>(l[i - 1]);
+        const double dr = static_cast<double>(r[i]) - static_cast<double>(r[i - 1]);
+        sumSq += dl * dl + dr * dr;
+    }
+    return std::sqrt(sumSq / (2.0 * static_cast<double>(nEnd - start - 1)));
+}
+
 Selene::Params presetToParams(const Selene::Preset& pr)
 {
     Selene::Params p;
     p.decaySec = pr.decaySec;
-    p.dampHz = pr.dampHz;
+    p.damp = pr.dampPct * 0.01f;
     p.preDelayMs = pr.preDelayMs;
     p.sway = pr.swayPct * 0.01f;
     p.eclipseMode = static_cast<Selene::EclipseMode>(pr.eclipseMode);
@@ -294,7 +322,7 @@ int main(int argc, char** argv)
             Selene::SeleneDSP dsp;
             Selene::Params p;
             p.decaySec = 8.0f;
-            p.dampHz = 4500.0f;
+            p.damp = 0.45f;
             p.preDelayMs = 10.0f;
             p.sway = 0.2f;
             p.tide = tideAmt;
@@ -426,7 +454,7 @@ int main(int argc, char** argv)
         Selene::SeleneDSP dsp;
         Selene::Params p;
         p.decaySec = 4.0f;
-        p.dampHz = 4500.0f;
+        p.damp = 0.45f;
         p.sway = 0.35f;
         p.mix = 1.0f;
         p.freeze = false;
@@ -498,6 +526,230 @@ int main(int argc, char** argv)
         if (maxDiff > 1e-6f)
         {
             std::cerr << "FAIL: Bypass altered signal\n";
+            return 1;
+        }
+    }
+
+    // 6. Tide Bloom sits at 100% when Tide is off
+    {
+        Selene::SeleneDSP dsp;
+        Selene::Params p;
+        p.tide = 0.0f;
+        p.mix = 1.0f;
+        p.damp = 0.40f;
+        dsp.setParams(p);
+        dsp.prepare(kSampleRate, kBlockSize);
+
+        const size_t len = static_cast<size_t>(kSampleRate * 1.5);
+        std::vector<float> l(len), r(len);
+        for (size_t n = 0; n < len; ++n)
+        {
+            const double t = static_cast<double>(n) / kSampleRate;
+            const float s = 0.55f * static_cast<float>(std::sin(2.0 * 3.14159265 * 220.0 * t));
+            l[n] = s;
+            r[n] = s;
+        }
+        processInBlocks(dsp, l, r);
+        const Stats st = measureBuffer(l, r);
+        std::cout << "Tide Bloom at Tide=0% | bloom=" << dsp.getTideBloom()
+                  << " | duck=" << dsp.getDuckGain()
+                  << " | RMS=" << st.rms << " | DC=" << st.dc << "\n";
+        if (st.nonFinite != 0 || std::abs(st.dc) > 0.002
+            || dsp.getTideBloom() < 0.999f || dsp.getDuckGain() < 0.999f)
+        {
+            std::cerr << "FAIL: Tide Bloom was not rock-steady at 100% with Tide off\n";
+            return 1;
+        }
+    }
+
+    // 7. Tide Input: 0 dB == 1.0x, +12 dB triggers stronger ducking
+    {
+        if (std::abs(Selene::tideInputGainFromDb(0.0f) - 1.0f) > 1.0e-6f)
+        {
+            std::cerr << "FAIL: Tide Input 0 dB is not 1.0x gain\n";
+            return 1;
+        }
+
+        const size_t len = static_cast<size_t>(kSampleRate * 2.0);
+        auto runTideInput = [&](float inputDb)
+        {
+            Selene::SeleneDSP dsp;
+            Selene::Params p;
+            p.decaySec = 7.0f;
+            p.damp = 0.42f;
+            p.tide = 0.90f;
+            p.tideInputDb = inputDb;
+            p.mix = 1.0f;
+            dsp.setParams(p);
+            dsp.prepare(kSampleRate, kBlockSize);
+
+            std::vector<float> l(len, 0.0f), r(len, 0.0f);
+            for (size_t n = 0; n < len; ++n)
+            {
+                const double t = static_cast<double>(n) / kSampleRate;
+                if (t < 0.45)
+                {
+                    const float s = 0.28f * static_cast<float>(std::sin(2.0 * 3.14159265 * 196.0 * t));
+                    l[n] = s;
+                    r[n] = s;
+                }
+                else if (t >= 1.0 && t < 1.30)
+                {
+                    // Keep the burst below the Tide detector ceiling at 0 dB so +12 dB can duck harder.
+                    const float s = 0.035f * static_cast<float>(std::sin(2.0 * 3.14159265 * 440.0 * t));
+                    l[n] = s;
+                    r[n] = s;
+                }
+            }
+            processInBlocks(dsp, l, r);
+            return measureBuffer(l, r, static_cast<size_t>(kSampleRate * 1.05),
+                                       static_cast<size_t>(kSampleRate * 1.28)).rms;
+        };
+
+        const double burst0 = runTideInput(0.0f);
+        const double burstPlus12 = runTideInput(12.0f);
+        std::cout << "Tide Input | 0 dB burstRMS=" << burst0
+                  << " | +12 dB burstRMS=" << burstPlus12 << "\n";
+        if (burstPlus12 >= burst0 * 0.92)
+        {
+            std::cerr << "FAIL: Tide Input +12 dB did not trigger stronger ducking\n";
+            return 1;
+        }
+    }
+
+    // 8. External sidechain ducks wet return independently of dry input
+    {
+        const size_t len = static_cast<size_t>(kSampleRate * 2.2);
+        auto runSidechainCase = [&](bool sidechainOn)
+        {
+            Selene::SeleneDSP dsp;
+            Selene::Params p;
+            p.decaySec = 8.0f;
+            p.damp = 0.40f;
+            p.tide = 0.95f;
+            p.tideSidechain = sidechainOn;
+            p.mix = 1.0f;
+            dsp.setParams(p);
+            dsp.prepare(kSampleRate, kBlockSize);
+
+            std::vector<float> l(len, 0.0f), r(len, 0.0f);
+            std::vector<float> scL(len, 0.0f), scR(len, 0.0f);
+            for (size_t n = 0; n < len; ++n)
+            {
+                const double t = static_cast<double>(n) / kSampleRate;
+                if (t < 0.55)
+                {
+                    const float s = 0.40f * static_cast<float>(std::sin(2.0 * 3.14159265 * 174.61 * t));
+                    l[n] = s;
+                    r[n] = s;
+                }
+                if (t >= 1.05 && t < 1.40)
+                {
+                    const float sc = 0.95f * static_cast<float>(std::sin(2.0 * 3.14159265 * 110.0 * t));
+                    scL[n] = sc;
+                    scR[n] = sc;
+                }
+            }
+
+            processInBlocksWithSidechain(dsp, l, r, scL, scR);
+            return measureBuffer(l, r, static_cast<size_t>(kSampleRate * 1.10),
+                                       static_cast<size_t>(kSampleRate * 1.38)).rms;
+        };
+
+        const double burstScOff = runSidechainCase(false);
+        const double burstScOn = runSidechainCase(true);
+        const double scDuckDb = 20.0 * std::log10(std::max(1e-6, burstScOn) / std::max(1e-6, burstScOff));
+        std::cout << "External Sidechain | offRMS=" << burstScOff
+                  << " | onRMS=" << burstScOn
+                  << " (" << scDuckDb << " dB)\n";
+        if (scDuckDb > -6.0)
+        {
+            std::cerr << "FAIL: External sidechain did not duck the wet return independently\n";
+            return 1;
+        }
+    }
+
+    // 9. Damp 0% is brighter than Damp 100%
+    {
+        auto runDampCase = [&](float dampAmt)
+        {
+            Selene::SeleneDSP dsp;
+            Selene::Params p;
+            p.decaySec = 3.5f;
+            p.damp = dampAmt;
+            p.sway = 0.0f;
+            p.tide = 0.0f;
+            p.varnish = 0.0f;
+            p.mix = 1.0f;
+            dsp.setParams(p);
+            dsp.prepare(kSampleRate, kBlockSize);
+
+            const size_t len = static_cast<size_t>(kSampleRate * 1.6);
+            std::vector<float> l(len, 0.0f), r(len, 0.0f);
+            for (size_t n = 0; n < static_cast<size_t>(kSampleRate * 0.08); ++n)
+            {
+                const float s = ((n % 2) == 0) ? 0.7f : -0.7f;
+                l[n] = s;
+                r[n] = s;
+            }
+            processInBlocks(dsp, l, r);
+            return highFrequencyEnergy(l, r, static_cast<size_t>(kSampleRate * 0.20),
+                                             static_cast<size_t>(kSampleRate * 1.20));
+        };
+
+        const double hfBright = runDampCase(0.0f);
+        const double hfDark = runDampCase(1.0f);
+        std::cout << "Damp Brightness | 0% HF=" << hfBright
+                  << " | 100% HF=" << hfDark << "\n";
+        if (hfBright <= hfDark * 1.15)
+        {
+            std::cerr << "FAIL: Damp 0% was not brighter than Damp 100%\n";
+            return 1;
+        }
+    }
+
+    // 10. Low Cut at 400 Hz attenuates 60 Hz sub energy
+    {
+        auto runLowCutCase = [&](float lowCutHz)
+        {
+            Selene::SeleneDSP dsp;
+            Selene::Params p;
+            p.decaySec = 2.4f;
+            p.damp = 0.20f;
+            p.lowCutHz = lowCutHz;
+            p.sway = 0.0f;
+            p.tide = 0.0f;
+            p.varnish = 0.0f;
+            p.mix = 1.0f;
+            p.eclipseMode = Selene::EclipseMode::Sub12;
+            p.eclipseAmount = 0.70f;
+            dsp.setParams(p);
+            dsp.prepare(kSampleRate, kBlockSize);
+
+            const size_t len = static_cast<size_t>(kSampleRate * 1.8);
+            std::vector<float> l(len), r(len);
+            for (size_t n = 0; n < len; ++n)
+            {
+                const double t = static_cast<double>(n) / kSampleRate;
+                const float s = 0.45f * static_cast<float>(std::sin(2.0 * 3.14159265 * 60.0 * t));
+                l[n] = s;
+                r[n] = s;
+            }
+            processInBlocks(dsp, l, r);
+            return measureBuffer(l, r, static_cast<size_t>(kSampleRate * 0.70),
+                                       static_cast<size_t>(kSampleRate * 1.70));
+        };
+
+        const Stats openSt = runLowCutCase(20.0f);
+        const Stats cutSt = runLowCutCase(400.0f);
+        std::cout << "Low Cut | 20 Hz RMS=" << openSt.rms
+                  << " | 400 Hz RMS=" << cutSt.rms
+                  << " | DC=" << cutSt.dc << "\n";
+        if (openSt.nonFinite != 0 || cutSt.nonFinite != 0
+            || std::abs(cutSt.dc) > 0.002
+            || cutSt.rms >= openSt.rms * 0.45)
+        {
+            std::cerr << "FAIL: Low Cut at 400 Hz did not attenuate 60 Hz sub energy\n";
             return 1;
         }
     }

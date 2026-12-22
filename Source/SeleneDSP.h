@@ -23,15 +23,32 @@ enum class EclipseMode : int
     DeepOct = 3
 };
 
+inline constexpr float kDampBrightHz = 19000.0f; // Damp 0%  — wide open / airy
+inline constexpr float kDampDarkHz   = 800.0f;   // Damp 100% — deep cavern low-pass
+
+inline float dampPercentToHz(float damp01) noexcept
+{
+    const float t = std::clamp(damp01, 0.0f, 1.0f);
+    return kDampBrightHz * std::pow(kDampDarkHz / kDampBrightHz, t);
+}
+
+inline float tideInputGainFromDb(float db) noexcept
+{
+    return std::pow(10.0f, std::clamp(db, -24.0f, 24.0f) / 20.0f);
+}
+
 struct Params
 {
     float decaySec = 4.8f;                  // 0.5 .. 35.0 seconds
-    float dampHz = 3800.0f;                 // 1200 .. 14000 Hz
+    float damp = 0.48f;                     // 0 .. 1 (0% bright/open, 100% dark)
     float preDelayMs = 24.0f;               // 0 .. 150 ms
+    float lowCutHz = 20.0f;                 // 20 .. 800 Hz (20 Hz = OFF)
     float sway = 0.32f;                     // 0 .. 1 (Bloodmoon pitch-modulated trails)
     EclipseMode eclipseMode = EclipseMode::Off;
     float eclipseAmount = 0.0f;             // 0 .. 1
     float tide = 0.35f;                     // 0 .. 1 (transient ducking)
+    float tideInputDb = 0.0f;               // -24 .. +24 dB detector gain
+    bool tideSidechain = false;             // EXT SC detector select
     float varnish = 0.28f;                  // 0 .. 1 (tail-only analog saturation & tape warmth)
     bool freeze = false;                    // Lunar Freeze latch
     float mix = 0.42f;                      // 0 .. 1
@@ -168,6 +185,55 @@ private:
     float z = 0.0f;
 };
 
+class Biquad
+{
+public:
+    void reset() noexcept
+    {
+        z1 = 0.0f;
+        z2 = 0.0f;
+    }
+
+    void setHighpassButterworth(float hz, float sampleRate) noexcept
+    {
+        const float nyquist = std::max(1000.0f, sampleRate * 0.49f);
+        const float freq = std::clamp(hz, 10.0f, nyquist);
+        const float w0 = kTwoPi * freq / std::max(sampleRate, 8000.0f);
+        const float cosw = std::cos(w0);
+        const float sinw = std::sin(w0);
+        const float alpha = sinw / (2.0f * 0.70710678118f); // Butterworth Q
+        const float b0n =  0.5f * (1.0f + cosw);
+        const float b1n = -(1.0f + cosw);
+        const float b2n =  0.5f * (1.0f + cosw);
+        const float a0n =  1.0f + alpha;
+        const float a1n = -2.0f * cosw;
+        const float a2n =  1.0f - alpha;
+        const float invA0 = 1.0f / a0n;
+        b0 = b0n * invA0;
+        b1 = b1n * invA0;
+        b2 = b2n * invA0;
+        a1 = a1n * invA0;
+        a2 = a2n * invA0;
+    }
+
+    float process(float x) noexcept
+    {
+        const float y = b0 * x + z1;
+        z1 = flushDenormal(b1 * x - a1 * y + z2);
+        z2 = flushDenormal(b2 * x - a2 * y);
+        return flushDenormal(y);
+    }
+
+private:
+    float b0 = 1.0f;
+    float b1 = 0.0f;
+    float b2 = 0.0f;
+    float a1 = 0.0f;
+    float a2 = 0.0f;
+    float z1 = 0.0f;
+    float z2 = 0.0f;
+};
+
 class DCBlocker
 {
 public:
@@ -255,11 +321,13 @@ public:
     {
         params = p;
         params.decaySec = std::clamp(params.decaySec, 0.5f, 35.0f);
-        params.dampHz = std::clamp(params.dampHz, 1200.0f, 14000.0f);
+        params.damp = std::clamp(params.damp, 0.0f, 1.0f);
         params.preDelayMs = std::clamp(params.preDelayMs, 0.0f, 150.0f);
+        params.lowCutHz = std::clamp(params.lowCutHz, 20.0f, 800.0f);
         params.sway = std::clamp(params.sway, 0.0f, 1.0f);
         params.eclipseAmount = std::clamp(params.eclipseAmount, 0.0f, 1.0f);
         params.tide = std::clamp(params.tide, 0.0f, 1.0f);
+        params.tideInputDb = std::clamp(params.tideInputDb, -24.0f, 24.0f);
         params.varnish = std::clamp(params.varnish, 0.0f, 1.0f);
         params.mix = std::clamp(params.mix, 0.0f, 1.0f);
         params.outputDb = std::clamp(params.outputDb, -12.0f, 12.0f);
@@ -322,6 +390,7 @@ public:
         duckAttackCoeff = 1.0f - static_cast<float>(std::exp(-1.0 / (0.0025 * sr)));
         duckReleaseCoeff = 1.0f - static_cast<float>(std::exp(-1.0 / (0.340 * sr)));
         meterCoeff = 1.0f - static_cast<float>(std::exp(-1.0 / (0.045 * sr)));
+        bloomMeterCoeff = 1.0f - static_cast<float>(std::exp(-1.0 / (0.080 * sr)));
         inHpfCoeff = 1.0f - static_cast<float>(std::exp(-kTwoPi * 55.0 / sr));
         eclipseLpCoeff = 1.0f - static_cast<float>(std::exp(-kTwoPi * 1850.0 / sr));
         varnishLpCoeff = 1.0f - static_cast<float>(std::exp(-kTwoPi * 4200.0 / sr));
@@ -363,14 +432,19 @@ public:
         inDcR.reset();
         wetDcL.reset();
         wetDcR.reset();
+        lowCutL.reset();
+        lowCutR.reset();
+        lowCutL.setHighpassButterworth(params.lowCutHz, static_cast<float>(sr));
+        lowCutR.setHighpassButterworth(params.lowCutHz, static_cast<float>(sr));
 
         eclipseFbL = 0.0f;
         eclipseFbR = 0.0f;
 
         // Snap smoothers to current params
         decaySmooth = params.decaySec;
-        dampSmooth = params.dampHz;
+        dampSmooth = params.damp;
         preDelaySmooth = params.preDelayMs * 0.001f * static_cast<float>(sr);
+        lowCutSmooth = params.lowCutHz;
         swaySmooth = params.sway;
         eclipseAmtSmooth = params.eclipseAmount;
         tideSmooth = params.tide;
@@ -382,28 +456,34 @@ public:
 
         tideEnv = 0.0f;
         tideDuckGain = 1.0f;
+        bloomMeter = 1.0f;
         wetRmsEnv = 0.0f;
         freezeRmsEnv = 0.0f;
         freezeTargetRms = 0.0f;
         wasFrozen = params.freeze;
 
-        tideBloom.store(0.0f, std::memory_order_relaxed);
+        tideBloom.store(1.0f, std::memory_order_relaxed);
         wetEnergy.store(0.0f, std::memory_order_relaxed);
         duckGainMeter.store(1.0f, std::memory_order_relaxed);
         freezeActive.store(params.freeze, std::memory_order_relaxed);
     }
 
-    void processBlock(float* left, float* right, int numSamples) noexcept
+    void processBlock(float* left, float* right, int numSamples,
+                      const float* sidechainLeft = nullptr,
+                      const float* sidechainRight = nullptr) noexcept
     {
         if (left == nullptr || right == nullptr || numSamples <= 0)
             return;
 
         const float targetDecay = params.decaySec;
-        const float targetDamp = params.dampHz;
+        const float targetDamp = params.damp;
         const float targetPreDelay = params.preDelayMs * 0.001f * static_cast<float>(sr);
+        const float targetLowCut = params.lowCutHz;
         const float targetSway = params.sway;
         const float targetEclipseAmt = (params.eclipseMode == EclipseMode::Off) ? 0.0f : params.eclipseAmount;
         const float targetTide = params.tide;
+        const float tideInGain = tideInputGainFromDb(params.tideInputDb);
+        const bool useSidechain = params.tideSidechain && sidechainLeft != nullptr;
         const float targetVarnish = params.varnish;
         const float targetMix = params.mix;
         const float targetOutGain = std::pow(10.0f, params.outputDb / 20.0f);
@@ -461,6 +541,7 @@ public:
             decaySmooth += smoothCoeff * (targetDecay - decaySmooth);
             dampSmooth += smoothCoeff * (targetDamp - dampSmooth);
             preDelaySmooth += smoothCoeff * (targetPreDelay - preDelaySmooth);
+            lowCutSmooth += smoothCoeff * (targetLowCut - lowCutSmooth);
             swaySmooth += smoothCoeff * (targetSway - swaySmooth);
             eclipseAmtSmooth += smoothCoeff * (targetEclipseAmt - eclipseAmtSmooth);
             tideSmooth += smoothCoeff * (targetTide - tideSmooth);
@@ -479,8 +560,15 @@ public:
                 continue;
             }
 
-            // 1. Tide transient envelope follower on dry input
-            const float dryPeak = std::max(std::abs(dryL), std::abs(dryR));
+            // 1. Tide transient envelope follower (internal dry or external sidechain)
+            float detL = dryL;
+            float detR = dryR;
+            if (useSidechain)
+            {
+                detL = sanitize(sidechainLeft[n]);
+                detR = (sidechainRight != nullptr) ? sanitize(sidechainRight[n]) : detL;
+            }
+            const float dryPeak = std::max(std::abs(detL), std::abs(detR)) * tideInGain;
             const float envCoeff = (dryPeak > tideEnv) ? tideAttackCoeff : tideReleaseCoeff;
             tideEnv = flushDenormal(tideEnv + envCoeff * (dryPeak - tideEnv));
 
@@ -489,6 +577,8 @@ public:
             const float targetDuck = 1.0f - duckDepth * envNorm;
             const float dCoeff = (targetDuck < tideDuckGain) ? duckAttackCoeff : duckReleaseCoeff;
             tideDuckGain = flushDenormal(tideDuckGain + dCoeff * (targetDuck - tideDuckGain));
+            if (tideSmooth <= 0.0005f)
+                tideDuckGain = 1.0f;
 
             // 2. Input conditioning + pre-delay (gated off smoothly in Lunar Freeze)
             const float inputGate = 1.0f - freezeSmooth;
@@ -515,8 +605,12 @@ public:
 
             // 4. 8-channel Dark FDN Reverb Core with Bloodmoon internal Sway
             // Effective damping cutoff: open up to 6.5 kHz in Freeze so frozen chords don't die dark
-            const float effDampHz = dampSmooth + freezeSmooth * std::max(0.0f, 6500.0f - dampSmooth);
-            const float dampCoeff = 1.0f - std::exp(-kTwoPi * effDampHz * invSr);
+            const float dampHz = dampPercentToHz(dampSmooth);
+            const float nyquistSafe = 0.45f * static_cast<float>(sr);
+            const float openDampHz = std::min(dampHz, nyquistSafe);
+            const float freezeOpenHz = std::min(6500.0f, nyquistSafe);
+            const float effDampHz = openDampHz + freezeSmooth * std::max(0.0f, freezeOpenHz - openDampHz);
+            const float dampCoeff = 1.0f - std::exp(-kTwoPi * std::clamp(effDampHz, 200.0f, nyquistSafe) * invSr);
 
             // Sway modulation depth & speed inside FDN
             const float swayRateMult = 1.0f + 0.85f * swaySmooth;
@@ -671,6 +765,15 @@ public:
             wetL = wetDcL.process(wetL);
             wetR = wetDcR.process(wetR);
 
+            // Post-reverb Low Cut (after FDN + Eclipse, before dry mix)
+            if (lowCutSmooth > 20.5f)
+            {
+                lowCutL.setHighpassButterworth(lowCutSmooth, static_cast<float>(sr));
+                lowCutR.setHighpassButterworth(lowCutSmooth, static_cast<float>(sr));
+                wetL = lowCutL.process(wetL);
+                wetR = lowCutR.process(wetR);
+            }
+
             // 8. Apply Tide transient ducking to wet return
             wetL *= tideDuckGain;
             wetR *= tideDuckGain;
@@ -705,11 +808,15 @@ public:
             right[n] = sanitize(outR);
         }
 
-        // Publish lock-free telemetry for the Moon Phase Display
+        // Publish lock-free telemetry for the Moon Phase Display.
+        // Tide Bloom tracks ducking openness directly: Tide 0% stays at 100%.
         const float energyNorm = std::clamp(wetRmsEnv * 3.8f, 0.0f, 1.0f);
-        const float bloomNorm = std::clamp(energyNorm * (0.28f + 0.72f * tideDuckGain), 0.0f, 1.0f);
+        const float bloomTarget = (params.tide <= 0.0005f) ? 1.0f : std::clamp(tideDuckGain, 0.0f, 1.0f);
+        bloomMeter = flushDenormal(bloomMeter + bloomMeterCoeff * (bloomTarget - bloomMeter));
+        if (params.tide <= 0.0005f)
+            bloomMeter = 1.0f;
         wetEnergy.store(energyNorm, std::memory_order_relaxed);
-        tideBloom.store(bloomNorm, std::memory_order_relaxed);
+        tideBloom.store(std::clamp(bloomMeter, 0.0f, 1.0f), std::memory_order_relaxed);
         duckGainMeter.store(tideDuckGain, std::memory_order_relaxed);
     }
 
@@ -755,6 +862,8 @@ private:
     DCBlocker inDcR;
     DCBlocker wetDcL;
     DCBlocker wetDcR;
+    Biquad lowCutL;
+    Biquad lowCutR;
 
     // Smoothing & envelope state
     float smoothCoeff = 0.001f;
@@ -764,13 +873,15 @@ private:
     float duckAttackCoeff = 0.01f;
     float duckReleaseCoeff = 0.0001f;
     float meterCoeff = 0.0005f;
+    float bloomMeterCoeff = 0.0003f;
     float inHpfCoeff = 0.007f;
     float eclipseLpCoeff = 0.22f;
     float varnishLpCoeff = 0.42f;
 
     float decaySmooth = 4.8f;
-    float dampSmooth = 3800.0f;
+    float dampSmooth = 0.48f;
     float preDelaySmooth = 1152.0f;
+    float lowCutSmooth = 20.0f;
     float swaySmooth = 0.32f;
     float eclipseAmtSmooth = 0.0f;
     float tideSmooth = 0.35f;
@@ -782,12 +893,13 @@ private:
 
     float tideEnv = 0.0f;
     float tideDuckGain = 1.0f;
+    float bloomMeter = 1.0f;
     float wetRmsEnv = 0.0f;
     float freezeRmsEnv = 0.0f;
     float freezeTargetRms = 0.0f;
     bool wasFrozen = false;
 
-    std::atomic<float> tideBloom { 0.0f };
+    std::atomic<float> tideBloom { 1.0f };
     std::atomic<float> wetEnergy { 0.0f };
     std::atomic<float> duckGainMeter { 1.0f };
     std::atomic<bool> freezeActive { false };

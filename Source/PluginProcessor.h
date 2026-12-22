@@ -15,6 +15,7 @@ public:
     void releaseResources() override;
 
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
+    using juce::AudioProcessor::processBlock;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
     juce::AudioProcessorEditor* createEditor() override;
@@ -54,10 +55,13 @@ private:
     std::atomic<float>* decayParam = nullptr;
     std::atomic<float>* dampParam = nullptr;
     std::atomic<float>* preDelayParam = nullptr;
+    std::atomic<float>* lowCutParam = nullptr;
     std::atomic<float>* swayParam = nullptr;
     std::atomic<float>* eclipseModeParam = nullptr;
     std::atomic<float>* eclipseAmountParam = nullptr;
     std::atomic<float>* tideParam = nullptr;
+    std::atomic<float>* tideInputParam = nullptr;
+    std::atomic<float>* tideSidechainParam = nullptr;
     std::atomic<float>* varnishParam = nullptr;
     std::atomic<float>* freezeParam = nullptr;
     std::atomic<float>* mixParam = nullptr;

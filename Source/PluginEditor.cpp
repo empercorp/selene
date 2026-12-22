@@ -98,9 +98,9 @@ void SeleneAudioProcessorEditor::MoonPhaseMedallion::setTelemetry(float bloom, f
     const float targetEnergy = std::clamp(energy, 0.0f, 1.0f);
     const float targetDuck = std::clamp(duckGain, 0.0f, 1.0f);
 
-    displayedBloom  += 0.16f * (targetBloom - displayedBloom);
-    displayedEnergy += 0.18f * (targetEnergy - displayedEnergy);
-    displayedDuck   += 0.22f * (targetDuck - displayedDuck);
+    displayedBloom  += 0.085f * (targetBloom - displayedBloom);
+    displayedEnergy += 0.10f * (targetEnergy - displayedEnergy);
+    displayedDuck   += 0.090f * (targetDuck - displayedDuck);
     isFrozen = frozen;
 
     pulsePhase += frozen ? 0.075f : 0.03f;
@@ -138,7 +138,6 @@ void SeleneAudioProcessorEditor::MoonPhaseMedallion::paint(juce::Graphics& g)
     // Medallion center
     const float cx = f.getCentreX();
     const float cy = f.getY() + 168.0f;
-    const float outerR = 68.0f;
     const float moonR = 44.0f;
 
     // Sparse 4-point antique gold stars in the dark field around the medallion
@@ -156,32 +155,6 @@ void SeleneAudioProcessorEditor::MoonPhaseMedallion::paint(juce::Graphics& g)
     {
         g.setColour(starColour.withAlpha(s.alpha));
         drawFourPointStar(g, cx + s.dx, cy + s.dy, s.sz, s.sz * 0.34f);
-    }
-
-    // Outer obsidian medallion well
-    juce::ColourGradient wellGrad(Palette::panelDark.brighter(0.05f), cx, cy - outerR * 0.4f,
-                                  Palette::panelInset, cx, cy + outerR, true);
-    g.setGradientFill(wellGrad);
-    g.fillEllipse(cx - outerR, cy - outerR, outerR * 2.0f, outerR * 2.0f);
-
-    // Thin warm-gold (or violet in Freeze) celestial ring
-    const auto ringCol = isFrozen ? Palette::lunarViolet : Palette::gold;
-    g.setColour(ringCol.withAlpha(0.75f));
-    g.drawEllipse(cx - outerR, cy - outerR, outerR * 2.0f, outerR * 2.0f, 1.25f);
-
-    // Inner delicate orbital ring + 12 zodiac-like ticks
-    const float orbitR = outerR - 8.0f;
-    g.setColour(Palette::hairline.withAlpha(0.85f));
-    g.drawEllipse(cx - orbitR, cy - orbitR, orbitR * 2.0f, orbitR * 2.0f, 0.8f);
-
-    for (int i = 0; i < 12; ++i)
-    {
-        const float a = static_cast<float>(i) * (juce::MathConstants<float>::twoPi / 12.0f);
-        const float r1 = orbitR - ((i % 3 == 0) ? 4.5f : 2.2f);
-        const float r2 = orbitR + 2.0f;
-        g.setColour((i % 3 == 0) ? ringCol.withAlpha(0.75f) : Palette::hairline);
-        g.drawLine(cx + std::cos(a) * r1, cy + std::sin(a) * r1,
-                   cx + std::cos(a) * r2, cy + std::sin(a) * r2, 1.0f);
     }
 
     // Soft atmospheric lunar halo glow
@@ -245,7 +218,8 @@ void SeleneAudioProcessorEditor::MoonPhaseMedallion::paint(juce::Graphics& g)
     // Bottom telemetry readout: Tide Ducking / Bloom bar
     const float barY = f.getBottom() - 62.0f;
     const float barX = f.getX() + 18.0f;
-    const float barW = f.getWidth() - 36.0f;
+    const float barRightPad = 16.0f;
+    const float barW = f.getWidth() - 18.0f - barRightPad;
 
     g.setColour(Palette::moonSilver);
     g.setFont(juce::Font(juce::FontOptions(9.2f).withStyle("Bold")));
@@ -254,6 +228,7 @@ void SeleneAudioProcessorEditor::MoonPhaseMedallion::paint(juce::Graphics& g)
 
     const int bloomPct = static_cast<int>(std::round(displayedBloom * 100.0f));
     g.setColour(isFrozen ? Palette::lunarLav : Palette::goldBright);
+    g.setFont(juce::Font(juce::FontOptions(juce::Font::getDefaultMonospacedFontName(), 9.2f, juce::Font::bold)));
     g.drawText(juce::String(bloomPct) + "%", static_cast<int>(barX), static_cast<int>(barY - 15.0f),
                static_cast<int>(barW), 13, juce::Justification::centredRight, false);
 
@@ -286,12 +261,14 @@ void SeleneAudioProcessorEditor::MoonPhaseMedallion::paint(juce::Graphics& g)
         g.fillRoundedRectangle(barX, duckY, barW * duckAmt, 4.0f, 2.0f);
     }
 
-    // Subtle poetic footer tag
-    g.setColour(Palette::moonSilver.withAlpha(0.75f));
-    g.setFont(juce::Font(juce::FontOptions(8.8f)));
-    g.drawText(isFrozen ? "SUSTAINING PAD" : "NOCTURNAL HALO",
-               bounds.getX() + 8, bounds.getBottom() - 22, bounds.getWidth() - 16, 14,
-               juce::Justification::centred, false);
+    if (isFrozen)
+    {
+        g.setColour(Palette::moonSilver.withAlpha(0.75f));
+        g.setFont(juce::Font(juce::FontOptions(8.8f)));
+        g.drawText("SUSTAINING PAD",
+                   bounds.getX() + 8, bounds.getBottom() - 22, bounds.getWidth() - 16, 14,
+                   juce::Justification::centred, false);
+    }
 }
 
 //==============================================================================
@@ -303,16 +280,20 @@ SeleneAudioProcessorEditor::SeleneAudioProcessorEditor(SeleneAudioProcessor& p)
       decayKnob("DECAY", false, false,
                 [](double v) { return juce::String(v, v >= 10.0 ? 1 : 2) + " s"; }),
       dampKnob("DAMP", false, false,
-               [](double v) { return (v >= 1000.0) ? (juce::String(v / 1000.0, 2) + " kHz")
-                                                   : (juce::String(static_cast<int>(std::round(v))) + " Hz"); }),
+               [](double v) { return juce::String(static_cast<int>(std::round(v))) + "%"; }),
       preDelayKnob("PRE-DELAY", false, false,
                    [](double v) { return juce::String(static_cast<int>(std::round(v))) + " ms"; }),
+      lowCutKnob("LOW CUT", false, false,
+                 [](double v) { return (v <= 20.5) ? juce::String("OFF")
+                                                   : (juce::String(static_cast<int>(std::round(v))) + " Hz"); }),
       swayKnob("SWAY", true, false,
                [](double v) { return juce::String(static_cast<int>(std::round(v))) + "%"; }),
       eclipseAmountKnob("ECLIPSE", false, true,
                         [](double v) { return juce::String(static_cast<int>(std::round(v))) + "%"; }),
       tideKnob("TIDE", true, true,
                [](double v) { return juce::String(static_cast<int>(std::round(v))) + "%"; }),
+      tideInputKnob("TIDE IN", false, true,
+                    [](double v) { return (v > 0.05 ? "+" : "") + juce::String(v, 1) + " dB"; }),
       varnishKnob("VARNISH", false, false,
                   [](double v) { return juce::String(static_cast<int>(std::round(v))) + "%"; }),
       mixKnob("MIX", false, false,
@@ -321,7 +302,7 @@ SeleneAudioProcessorEditor::SeleneAudioProcessorEditor(SeleneAudioProcessor& p)
                  [](double v) { return (v > 0.05 ? "+" : "") + juce::String(v, 1) + " dB"; })
 {
     setLookAndFeel(&lookAndFeel);
-    setSize(860, 440);
+    setSize(860, 472);
 
     // Preset selector
     for (int i = 0; i < audioProcessor.getNumPrograms(); ++i)
@@ -356,10 +337,14 @@ SeleneAudioProcessorEditor::SeleneAudioProcessorEditor(SeleneAudioProcessor& p)
     addAndMakeVisible(decayKnob);
     addAndMakeVisible(dampKnob);
     addAndMakeVisible(preDelayKnob);
+    addAndMakeVisible(lowCutKnob);
     addAndMakeVisible(swayKnob);
     addAndMakeVisible(eclipseAmountKnob);
     addAndMakeVisible(moonMedallion);
     addAndMakeVisible(tideKnob);
+    addAndMakeVisible(tideInputKnob);
+    sidechainButton.setButtonText("SC");
+    addAndMakeVisible(sidechainButton);
     addAndMakeVisible(varnishKnob);
     addAndMakeVisible(mixKnob);
     addAndMakeVisible(outputKnob);
@@ -369,10 +354,13 @@ SeleneAudioProcessorEditor::SeleneAudioProcessorEditor(SeleneAudioProcessor& p)
     decayAtt         = std::make_unique<SliderAttachment>(apvts, "decay", decayKnob.getSlider());
     dampAtt          = std::make_unique<SliderAttachment>(apvts, "damp", dampKnob.getSlider());
     preDelayAtt      = std::make_unique<SliderAttachment>(apvts, "preDelay", preDelayKnob.getSlider());
+    lowCutAtt        = std::make_unique<SliderAttachment>(apvts, "low_cut", lowCutKnob.getSlider());
     swayAtt          = std::make_unique<SliderAttachment>(apvts, "sway", swayKnob.getSlider());
     eclipseModeAtt   = std::make_unique<ComboAttachment>(apvts, "eclipseMode", eclipseModeBox);
     eclipseAmountAtt = std::make_unique<SliderAttachment>(apvts, "eclipseAmount", eclipseAmountKnob.getSlider());
     tideAtt          = std::make_unique<SliderAttachment>(apvts, "tide", tideKnob.getSlider());
+    tideInputAtt     = std::make_unique<SliderAttachment>(apvts, "tide_input", tideInputKnob.getSlider());
+    sidechainAtt     = std::make_unique<ButtonAttachment>(apvts, "tide_sidechain", sidechainButton);
     varnishAtt       = std::make_unique<SliderAttachment>(apvts, "varnish", varnishKnob.getSlider());
     freezeAtt        = std::make_unique<ButtonAttachment>(apvts, "freeze", freezeButton);
     mixAtt           = std::make_unique<SliderAttachment>(apvts, "mix", mixKnob.getSlider());
@@ -444,7 +432,7 @@ void SeleneAudioProcessorEditor::paint(juce::Graphics& g)
     // Subtle Eclipse Mode sub-label inside LUNAR MOD
     g.setColour(Palette::moonSilver);
     g.setFont(juce::Font(juce::FontOptions(9.5f).withStyle("Bold")));
-    g.drawText("ECLIPSE HALO MODE", 234, topY + 194, 168, 14, juce::Justification::centred, false);
+    g.drawText("ECLIPSE HALO MODE", 234, topY + 206, 168, 14, juce::Justification::centred, false);
 }
 
 void SeleneAudioProcessorEditor::resized()
@@ -455,24 +443,27 @@ void SeleneAudioProcessorEditor::resized()
     bypassButton.setBounds(758, 14, 88, 26);
 
     const int topY = 64;
-    const int panelH = getHeight() - topY - 14; // 362
+    const int panelH = getHeight() - topY - 14;
 
-    // 1. CAVERN panel { 14, 64, 196, 362 }
-    decayKnob.setBounds(48, topY + 46, 128, 134);
-    dampKnob.setBounds(22, topY + 206, 90, 118);
-    preDelayKnob.setBounds(112, topY + 206, 90, 118);
+    // 1. CAVERN panel { 14, 64, 196, panelH }
+    decayKnob.setBounds(42, topY + 38, 120, 124);
+    dampKnob.setBounds(18, topY + 168, 84, 104);
+    preDelayKnob.setBounds(102, topY + 168, 84, 104);
+    lowCutKnob.setBounds(56, topY + 278, 92, 108);
 
-    // 2. LUNAR MOD panel { 220, 64, 196, 362 }
-    swayKnob.setBounds(252, topY + 40, 132, 144);
-    eclipseModeBox.setBounds(244, topY + 210, 148, 26);
-    eclipseAmountKnob.setBounds(270, topY + 244, 96, 108);
+    // 2. LUNAR MOD panel { 220, 64, 196, panelH }
+    swayKnob.setBounds(252, topY + 44, 132, 148);
+    eclipseModeBox.setBounds(244, topY + 222, 148, 26);
+    eclipseAmountKnob.setBounds(270, topY + 262, 96, 112);
 
-    // 3. Centerpiece Moon Phase Medallion { 426, 64, 186, 362 }
+    // 3. Centerpiece Moon Phase Medallion { 426, 64, 186, panelH }
     moonMedallion.setBounds(426, topY, 186, panelH);
 
-    // 4. TIDE & SPACE panel { 622, 64, 224, 362 }
-    tideKnob.setBounds(630, topY + 44, 114, 136);
-    varnishKnob.setBounds(744, topY + 56, 94, 120);
-    mixKnob.setBounds(634, topY + 206, 98, 120);
-    outputKnob.setBounds(736, topY + 206, 98, 120);
+    // 4. TIDE & SPACE panel { 622, 64, 224, panelH }
+    tideKnob.setBounds(628, topY + 34, 104, 112);
+    tideInputKnob.setBounds(736, topY + 36, 100, 108);
+    sidechainButton.setBounds(688, topY + 150, 92, 24);
+    varnishKnob.setBounds(628, topY + 180, 100, 100);
+    mixKnob.setBounds(736, topY + 180, 100, 100);
+    outputKnob.setBounds(682, topY + 284, 104, 96);
 }
