@@ -1,0 +1,133 @@
+name: Build Selene. (macOS AU/VST3 + Windows VST3)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run DSP Smoke Test (Clang C++20)
+        run: |
+          clang++ -std=c++20 -O2 -Wall -Wextra -Werror tests/dsp_smoke_test.cpp -o dsp_smoke_test
+          ./dsp_smoke_test
+          rm -f dsp_smoke_test
+
+      - name: Configure CMake (Universal arm64 + x86_64)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+
+      - name: Build AU and VST3
+        run: |
+          cmake --build build --config Release --target Selene_AU Selene_VST3 -j4
+
+      - name: Ad-hoc sign AU and VST3
+        run: |
+          shopt -s nullglob
+          au_bundles=(build/Selene_artefacts/Release/AU/*.component)
+          vst3_bundles=(build/Selene_artefacts/Release/VST3/*.vst3)
+          if [ ${#au_bundles[@]} -eq 0 ] || [ ${#vst3_bundles[@]} -eq 0 ]; then
+            echo "Missing AU or VST3 bundle after build"
+            ls -laR build/Selene_artefacts/Release || true
+            exit 1
+          fi
+          for bundle in "${au_bundles[@]}" "${vst3_bundles[@]}"; do
+            codesign --force --deep --sign - "$bundle"
+            codesign --verify --verbose=2 "$bundle"
+          done
+
+      - name: Install AU locally and run auval
+        run: |
+          mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
+          cp -R build/Selene_artefacts/Release/AU/*.component "$HOME/Library/Audio/Plug-Ins/Components/"
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          auval -v aufx Seln EmpC
+
+      - name: Package macOS AU + VST3
+        run: |
+          mkdir -p dist/Selene-macOS
+          cp -R build/Selene_artefacts/Release/AU/*.component dist/Selene-macOS/
+          cp -R build/Selene_artefacts/Release/VST3/*.vst3 dist/Selene-macOS/
+          cp README.md dist/Selene-macOS/
+          ditto -c -k --sequesterRsrc --keepParent dist/Selene-macOS Selene-macOS.zip
+          ls -lh Selene-macOS.zip
+
+      - name: Upload macOS Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Selene-macOS
+          path: Selene-macOS.zip
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Run DSP Smoke Test (MSVC C++20)
+        shell: cmd
+        run: |
+          cl /std:c++20 /O2 /W4 /WX /EHsc tests/dsp_smoke_test.cpp /Fe:dsp_smoke_test.exe
+          dsp_smoke_test.exe
+          del /Q dsp_smoke_test.exe dsp_smoke_test.obj
+
+      - name: Configure CMake
+        run: |
+          cmake -B build -A x64
+
+      - name: Build VST3
+        run: |
+          cmake --build build --config Release --target Selene_VST3 --parallel
+
+      - name: Package Windows VST3
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/Selene-Windows | Out-Null
+          Copy-Item -Recurse "build/Selene_artefacts/Release/VST3/*.vst3" dist/Selene-Windows/
+          Copy-Item README.md dist/Selene-Windows/
+          Compress-Archive -Path dist/Selene-Windows -DestinationPath Selene-Windows.zip -Force
+          Get-Item Selene-Windows.zip
+
+      - name: Upload Windows Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Selene-Windows
+          path: Selene-Windows.zip
+
+  publish-release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [ build-macos, build-windows ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Selene-macOS
+          path: release-assets
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Selene-Windows
+          path: release-assets
+
+      - name: Publish latest build release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete latest --yes 2>/dev/null || true
+          gh release create latest release-assets/Selene-macOS.zip release-assets/Selene-Windows.zip \
+            --title "Selene. — Latest Build" \
+            --notes "macOS Universal (AU + VST3) and Windows (VST3) builds of Selene. by Emperess Corp."
